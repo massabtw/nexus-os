@@ -1501,14 +1501,21 @@ export class EcosystemRegistry {
       stats.totalErrors += 1;
     }
 
-    // Track rolling 10-second RPS window
+    // Track bounded rolling 10-second RPS window
     stats.recentTimestamps.push(now);
     const windowStart = now - 10_000;
+    let trimIdx = 0;
     while (
-      stats.recentTimestamps.length > 0 &&
-      stats.recentTimestamps[0] < windowStart
+      trimIdx < stats.recentTimestamps.length &&
+      stats.recentTimestamps[trimIdx] < windowStart
     ) {
-      stats.recentTimestamps.shift();
+      trimIdx += 1;
+    }
+    if (trimIdx > 0) {
+      stats.recentTimestamps = stats.recentTimestamps.slice(trimIdx);
+    }
+    if (stats.recentTimestamps.length > 2000) {
+      stats.recentTimestamps = stats.recentTimestamps.slice(-2000);
     }
     this.trafficStats.set(resolved, stats);
 

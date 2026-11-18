@@ -1000,7 +1000,8 @@ export default function NexusControlPlanePage() {
                         ? 'bg-emerald-500/15 text-emerald-300 border-emerald-400/45'
                         : lastDecision.outcome === 'FAILOVER_ROUTED'
                           ? 'bg-amber-500/15 text-amber-300 border-amber-400/45'
-                          : lastDecision.outcome === 'RATE_LIMITED'
+                          : lastDecision.outcome === 'RATE_LIMITED' ||
+                              lastDecision.outcome === 'BUDGET_EXCEEDED'
                             ? 'bg-rose-500/20 text-rose-300 border-rose-500/50'
                             : 'bg-cyan-500/15 text-cyan-300 border-cyan-400/45'
                     }`}

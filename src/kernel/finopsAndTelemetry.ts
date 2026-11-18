@@ -38,6 +38,17 @@ const DEFAULT_DAILY_BUDGET_USD = 250;
 const DEFAULT_MAX_ENTRIES = 5000;
 const DEFAULT_MAX_RECENT_ENTRIES = 100;
 const DEFAULT_MAX_TRACES = 200;
+const DEFAULT_MAX_SPANS_PER_TRACE = 10_000;
+const NANO_PER_USD = 1_000_000_000;
+
+function usdToNano(value: number): bigint {
+  if (!Number.isFinite(value) || value <= 0) return 0n;
+  return BigInt(Math.round(value * NANO_PER_USD));
+}
+
+function nanoToUsd(nano: bigint): number {
+  return Number(nano) / NANO_PER_USD;
+}
 
 function roundMs(value: number): number {
   return Math.round(value * 1000) / 1000;
@@ -133,8 +144,8 @@ interface InternalProviderAccumulator {
   failures: number;
   inputTokens: number;
   outputTokens: number;
-  totalCostUsd: number;
-  savedCostUsd: number;
+  totalCostNano: bigint;
+  savedCostNano: bigint;
   totalLatencyMs: number;
 }
 
@@ -148,8 +159,8 @@ function createProviderAccumulators(): Record<ProviderId, InternalProviderAccumu
       failures: 0,
       inputTokens: 0,
       outputTokens: 0,
-      totalCostUsd: 0,
-      savedCostUsd: 0,
+      totalCostNano: 0n,
+      savedCostNano: 0n,
       totalLatencyMs: 0,
     };
   }
@@ -158,12 +169,15 @@ function createProviderAccumulators(): Record<ProviderId, InternalProviderAccumu
 
 export class FinOpsLedger {
   private dailyBudgetUsd: number;
+  private dailyBudgetNano: bigint;
   private readonly maxEntries: number;
   private readonly maxRecentEntries: number;
   private readonly nowFn: () => number;
 
   private entries: FinOpsLedgerEntry[] = [];
+  private entriesHead = 0;
   private latenciesMs: number[] = [];
+  private latenciesHead = 0;
   private entrySeq = 0;
 
   private totalRequests = 0;
@@ -176,9 +190,9 @@ export class FinOpsLedger {
   private totalRawTokens = 0;
   private totalSavedTokens = 0;
 
-  private totalSpendUsd = 0;
-  private totalBaselineUsd = 0;
-  private totalSavedUsd = 0;
+  private totalSpendNano = 0n;
+  private totalBaselineNano = 0n;
+  private totalSavedNano = 0n;
 
   private byProvider: Record<ProviderId, InternalProviderAccumulator> =
     createProviderAccumulators();
@@ -189,6 +203,7 @@ export class FinOpsLedger {
         Number.isFinite(optionsOrBudget) && optionsOrBudget >= 0
           ? optionsOrBudget
           : DEFAULT_DAILY_BUDGET_USD;
+      this.dailyBudgetNano = usdToNano(this.dailyBudgetUsd);
       this.maxEntries = DEFAULT_MAX_ENTRIES;
       this.maxRecentEntries = DEFAULT_MAX_RECENT_ENTRIES;
       this.nowFn = () => Date.now();
@@ -200,6 +215,7 @@ export class FinOpsLedger {
         opts.dailyBudgetUsd >= 0
           ? opts.dailyBudgetUsd
           : DEFAULT_DAILY_BUDGET_USD;
+      this.dailyBudgetNano = usdToNano(this.dailyBudgetUsd);
       this.maxEntries =
         opts.maxEntries !== undefined && opts.maxEntries > 0
           ? Math.floor(opts.maxEntries)
@@ -214,7 +230,7 @@ export class FinOpsLedger {
 
   /**
    * Records a GatewayDecision and optional extra AST-pruned tokens (e.g. from token-diet-mcp)
-   * into the FinOps ledger.
+   * into the FinOps ledger using exact integer nanodollar accumulation (zero float drift).
    */
   public recordDecision(
     decision: GatewayDecision,
@@ -227,6 +243,8 @@ export class FinOpsLedger {
     const isCacheHit =
       decision.cacheHit || decision.outcome === 'SEMANTIC_CACHE_HIT';
     const isRateLimited = decision.outcome === 'RATE_LIMITED';
+    const isBudgetExceeded = decision.outcome === 'BUDGET_EXCEEDED';
+    const isBlocked = isRateLimited || isBudgetExceeded;
     const isFailover = decision.outcome === 'FAILOVER_ROUTED';
 
     const decInput = Math.max(0, Math.round(decision.inputTokens || 0));
@@ -243,7 +261,7 @@ export class FinOpsLedger {
       billedOutputTokens = 0;
       savedTokens = decInput + decOutput + prunedExtra;
       rawTokens = savedTokens;
-    } else if (isRateLimited) {
+    } else if (isBlocked) {
       billedInputTokens = 0;
       billedOutputTokens = 0;
       savedTokens = prunedExtra;
@@ -255,24 +273,40 @@ export class FinOpsLedger {
       rawTokens = billedInputTokens + billedOutputTokens + prunedExtra;
     }
 
-    const costUsd =
-      isCacheHit || isRateLimited
-        ? 0
-        : Math.max(0, Number.isFinite(decision.actualCostUsd) ? decision.actualCostUsd : 0);
-    const rawBaseline = Math.max(
-      0,
-      Number.isFinite(decision.baselineCostUsd) ? decision.baselineCostUsd : 0
+    const costNano =
+      isCacheHit || isBlocked
+        ? 0n
+        : usdToNano(
+            Math.max(
+              0,
+              Number.isFinite(decision.actualCostUsd) ? decision.actualCostUsd : 0
+            )
+          );
+    const rawBaselineNano = usdToNano(
+      Math.max(
+        0,
+        Number.isFinite(decision.baselineCostUsd) ? decision.baselineCostUsd : 0
+      )
     );
-    const rawSaved = Math.max(
-      0,
-      Number.isFinite(decision.savedCostUsd) ? decision.savedCostUsd : 0
+    const rawSavedNano = usdToNano(
+      Math.max(
+        0,
+        Number.isFinite(decision.savedCostUsd) ? decision.savedCostUsd : 0
+      )
     );
-    const baselineCostUsd = Math.max(rawBaseline, costUsd + rawSaved);
-    const savedCostUsd = Math.max(rawSaved, Math.max(0, baselineCostUsd - costUsd));
+    const sumCostSaved = costNano + rawSavedNano;
+    const baselineNano =
+      rawBaselineNano > sumCostSaved ? rawBaselineNano : sumCostSaved;
+    const diffNano = baselineNano > costNano ? baselineNano - costNano : 0n;
+    const savedNano = rawSavedNano > diffNano ? rawSavedNano : diffNano;
     const latencyMs = Math.max(
       0,
       Number.isFinite(decision.latencyMs) ? decision.latencyMs : 0
     );
+
+    const costUsd = nanoToUsd(costNano);
+    const baselineCostUsd = nanoToUsd(baselineNano);
+    const savedCostUsd = nanoToUsd(savedNano);
 
     this.entrySeq += 1;
     const entry: FinOpsLedgerEntry = {
@@ -291,9 +325,9 @@ export class FinOpsLedger {
       outputTokens: billedOutputTokens,
       rawTokens,
       savedTokens,
-      costUsd: roundUsd(costUsd),
-      baselineCostUsd: roundUsd(baselineCostUsd),
-      savedCostUsd: roundUsd(savedCostUsd),
+      costUsd,
+      baselineCostUsd,
+      savedCostUsd,
       latencyMs: roundMs(latencyMs),
       cacheHit: isCacheHit,
     };
@@ -301,37 +335,45 @@ export class FinOpsLedger {
     this.totalRequests += 1;
     if (isCacheHit) this.cacheHits += 1;
     if (isFailover) this.failovers += 1;
-    if (isRateLimited) this.rateLimited += 1;
+    if (isBlocked) this.rateLimited += 1;
 
     this.totalInputTokens += billedInputTokens;
     this.totalOutputTokens += billedOutputTokens;
     this.totalRawTokens += rawTokens;
     this.totalSavedTokens += savedTokens;
 
-    this.totalSpendUsd += costUsd;
-    this.totalBaselineUsd += baselineCostUsd;
-    this.totalSavedUsd += savedCostUsd;
+    this.totalSpendNano += costNano;
+    this.totalBaselineNano += baselineNano;
+    this.totalSavedNano += savedNano;
 
     this.latenciesMs.push(latencyMs);
-    if (this.latenciesMs.length > this.maxEntries) {
-      this.latenciesMs.shift();
+    if (this.latenciesMs.length - this.latenciesHead > this.maxEntries) {
+      this.latenciesHead += 1;
+      if (this.latenciesHead >= this.maxEntries) {
+        this.latenciesMs = this.latenciesMs.slice(this.latenciesHead);
+        this.latenciesHead = 0;
+      }
     }
 
     const providerAcc = this.byProvider[decision.selectedProvider];
     if (providerAcc) {
       providerAcc.requests += 1;
       if (isCacheHit) providerAcc.cacheHits += 1;
-      if (isRateLimited) providerAcc.failures += 1;
+      if (isBlocked) providerAcc.failures += 1;
       providerAcc.inputTokens += billedInputTokens;
       providerAcc.outputTokens += billedOutputTokens;
-      providerAcc.totalCostUsd += costUsd;
-      providerAcc.savedCostUsd += savedCostUsd;
+      providerAcc.totalCostNano += costNano;
+      providerAcc.savedCostNano += savedNano;
       providerAcc.totalLatencyMs += latencyMs;
     }
 
     this.entries.push(entry);
-    if (this.entries.length > this.maxEntries) {
-      this.entries.shift();
+    if (this.entries.length - this.entriesHead > this.maxEntries) {
+      this.entriesHead += 1;
+      if (this.entriesHead >= this.maxEntries) {
+        this.entries = this.entries.slice(this.entriesHead);
+        this.entriesHead = 0;
+      }
     }
 
     return { ...entry };
@@ -342,14 +384,33 @@ export class FinOpsLedger {
       throw new Error(`Invalid daily budget USD: ${usd}`);
     }
     this.dailyBudgetUsd = usd;
+    this.dailyBudgetNano = usdToNano(usd);
   }
 
   public getDailyBudget(): number {
     return this.dailyBudgetUsd;
   }
 
+  public getRemainingBudget(): number {
+    const remainingNano =
+      this.dailyBudgetNano > this.totalSpendNano
+        ? this.dailyBudgetNano - this.totalSpendNano
+        : 0n;
+    return nanoToUsd(remainingNano);
+  }
+
+  public canAfford(estimatedCostUsd: number): boolean {
+    if (!Number.isFinite(estimatedCostUsd) || estimatedCostUsd < 0) {
+      return false;
+    }
+    if (this.dailyBudgetNano <= this.totalSpendNano) {
+      return false;
+    }
+    return this.totalSpendNano + usdToNano(estimatedCostUsd) <= this.dailyBudgetNano;
+  }
+
   public getEntries(): FinOpsLedgerEntry[] {
-    return this.entries.map((entry) => ({ ...entry }));
+    return this.entries.slice(this.entriesHead).map((entry) => ({ ...entry }));
   }
 
   public getSnapshot(): FinOpsSnapshot {
@@ -357,16 +418,14 @@ export class FinOpsLedger {
       this.totalRequests > 0
         ? roundPct((this.cacheHits / this.totalRequests) * 100)
         : 0;
-    const totalSpendUsd = roundUsd(this.totalSpendUsd);
-    const totalBaselineUsd = roundUsd(this.totalBaselineUsd);
-    const totalSavedUsd = roundUsd(this.totalSavedUsd);
+    const totalSpendUsd = nanoToUsd(this.totalSpendNano);
+    const totalBaselineUsd = nanoToUsd(this.totalBaselineNano);
+    const totalSavedUsd = nanoToUsd(this.totalSavedNano);
     const savingsPct =
-      this.totalBaselineUsd > 0
-        ? roundPct(clamp((this.totalSavedUsd / this.totalBaselineUsd) * 100, 0, 100))
+      totalBaselineUsd > 0
+        ? roundPct(clamp((totalSavedUsd / totalBaselineUsd) * 100, 0, 100))
         : 0;
-    const remainingBudgetUsd = roundUsd(
-      Math.max(0, this.dailyBudgetUsd - this.totalSpendUsd)
-    );
+    const remainingBudgetUsd = this.getRemainingBudget();
 
     const byProvider = {} as Record<ProviderId, ProviderCostBreakdown>;
     for (const provider of ALL_PROVIDERS) {
@@ -378,14 +437,15 @@ export class FinOpsLedger {
         failures: acc.failures,
         inputTokens: acc.inputTokens,
         outputTokens: acc.outputTokens,
-        totalCostUsd: roundUsd(acc.totalCostUsd),
-        savedCostUsd: roundUsd(acc.savedCostUsd),
+        totalCostUsd: nanoToUsd(acc.totalCostNano),
+        savedCostUsd: nanoToUsd(acc.savedCostNano),
         avgLatencyMs:
           acc.requests > 0 ? roundMs(acc.totalLatencyMs / acc.requests) : 0,
       };
     }
 
-    const recentSlice = this.entries
+    const activeEntries = this.entries.slice(this.entriesHead);
+    const recentSlice = activeEntries
       .slice(-this.maxRecentEntries)
       .reverse()
       .map((entry) => ({ ...entry }));
@@ -403,10 +463,14 @@ export class FinOpsLedger {
       totalSpendUsd,
       totalBaselineUsd,
       totalSavedUsd,
-      dailyBudgetUsd: roundUsd(this.dailyBudgetUsd),
+      dailyBudgetUsd: nanoToUsd(this.dailyBudgetNano),
       remainingBudgetUsd,
       savingsPct,
-      latencyPercentiles: computePercentiles(this.latenciesMs),
+      latencyPercentiles: computePercentiles(
+        this.latenciesHead > 0
+          ? this.latenciesMs.slice(this.latenciesHead)
+          : this.latenciesMs
+      ),
       byProvider,
       recentEntries: recentSlice,
       generatedAt: this.nowFn(),
@@ -415,7 +479,9 @@ export class FinOpsLedger {
 
   public reset(): void {
     this.entries = [];
+    this.entriesHead = 0;
     this.latenciesMs = [];
+    this.latenciesHead = 0;
     this.entrySeq = 0;
     this.totalRequests = 0;
     this.cacheHits = 0;
@@ -425,9 +491,9 @@ export class FinOpsLedger {
     this.totalOutputTokens = 0;
     this.totalRawTokens = 0;
     this.totalSavedTokens = 0;
-    this.totalSpendUsd = 0;
-    this.totalBaselineUsd = 0;
-    this.totalSavedUsd = 0;
+    this.totalSpendNano = 0n;
+    this.totalBaselineNano = 0n;
+    this.totalSavedNano = 0n;
     this.byProvider = createProviderAccumulators();
   }
 }
@@ -626,12 +692,12 @@ export function buildTraceWaterfall(
     const durationMs = roundMs(Math.max(0, span.durationMs));
     const leftPct =
       totalDurationMs > 0
-        ? clamp(Math.round((startOffsetMs / totalDurationMs) * 10000) / 10000, 0, 100)
+        ? clamp(Math.round((startOffsetMs / totalDurationMs) * 10000) / 100, 0, 100)
         : 0;
     const widthPct =
       totalDurationMs > 0
         ? clamp(
-            Math.round((durationMs / totalDurationMs) * 10000) / 10000,
+            Math.round((durationMs / totalDurationMs) * 10000) / 100,
             0,
             Math.max(0, 100 - leftPct)
           )
@@ -696,56 +762,111 @@ export function buildTraceWaterfall(
   const dpMemo = new Map<string, number>();
   const dpVisited = new Set<string>();
 
-  const computeChainOnSiblings = (siblings: OtelSpan[]): SiblingChainResult => {
+  const solveSiblingChain = (
+    siblings: OtelSpan[],
+    getWeight: (span: OtelSpan) => number
+  ): SiblingChainResult => {
     if (siblings.length === 0) {
       return { totalDurationMs: 0, chainSpanIds: [] };
     }
 
     const sorted = [...siblings].sort(compareSpans);
     const n = sorted.length;
-
     const nodeIds = sorted.map((s) =>
       getStringAttr(s.attributes, ['dag.node_id', 'nodeId'])
     );
     const depsList = sorted.map((s) => parseDependsOn(s));
-    const weights = sorted.map((s) => Math.max(0, s.durationMs));
+    const weights = sorted.map(getWeight);
+
+    const adj: number[][] = Array.from({ length: n }, () => []);
+    const inDeg = new Array<number>(n).fill(0);
+    const edgeSet = new Set<number>();
+
+    const addEdge = (fromIdx: number, toIdx: number): void => {
+      const key = fromIdx * n + toIdx;
+      if (!edgeSet.has(key)) {
+        edgeSet.add(key);
+        adj[fromIdx].push(toIdx);
+        inDeg[toIdx] += 1;
+      }
+    };
+
+    // Pass 1: explicit dag.depends_on edges (even when timestamps tie)
+    for (let i = 0; i < n; i++) {
+      const uNodeId = nodeIds[i];
+      if (uNodeId === undefined) continue;
+      for (let j = 0; j < n; j++) {
+        if (i !== j && depsList[j].has(uNodeId)) {
+          addEdge(i, j);
+        }
+      }
+    }
+
+    // Pass 2: non-overlapping sequential temporal edges (only when no reverse explicit edge exists)
+    for (let i = 0; i < n; i++) {
+      const u = sorted[i];
+      const uEnd = Math.max(u.endTimeMs, u.startTimeMs + Math.max(0, u.durationMs));
+      if (u.durationMs <= 0) continue;
+      for (let j = i + 1; j < n; j++) {
+        const v = sorted[j];
+        if (v.durationMs <= 0) continue;
+        if (uEnd <= v.startTimeMs + 0.001 && !edgeSet.has(j * n + i)) {
+          addEdge(i, j);
+        }
+      }
+    }
+
+    // Kahn topological ordering over sibling DAG (gracefully breaks contradictory cycles)
+    const queue: number[] = [];
+    for (let i = 0; i < n; i++) {
+      if (inDeg[i] === 0) queue.push(i);
+    }
+    const topo: number[] = [];
+    const inTopo = new Uint8Array(n);
+    let qHead = 0;
+    while (qHead < queue.length) {
+      const u = queue[qHead++];
+      topo.push(u);
+      inTopo[u] = 1;
+      for (const v of adj[u]) {
+        inDeg[v] -= 1;
+        if (inDeg[v] === 0) queue.push(v);
+      }
+    }
+    if (topo.length < n) {
+      for (let i = 0; i < n; i++) {
+        if (!inTopo[i]) topo.push(i);
+      }
+    }
+
+    const topoPos = new Array<number>(n);
+    for (let k = 0; k < n; k++) {
+      topoPos[topo[k]] = k;
+    }
 
     const bestDur = new Array<number>(n).fill(0);
     const bestCount = new Array<number>(n).fill(1);
     const bestNext = new Array<number>(n).fill(-1);
 
-    for (let i = n - 1; i >= 0; i--) {
-      bestDur[i] = weights[i];
-      bestCount[i] = 1;
-      bestNext[i] = -1;
+    for (let k = n - 1; k >= 0; k--) {
+      const u = topo[k];
+      bestDur[u] = weights[u];
+      bestCount[u] = 1;
+      bestNext[u] = -1;
 
-      const u = sorted[i];
-      const uEnd = Math.max(u.endTimeMs, u.startTimeMs + Math.max(0, u.durationMs));
-      const uNodeId = nodeIds[i];
-
-      for (let j = i + 1; j < n; j++) {
-        const v = sorted[j];
-        const explicitDep = uNodeId !== undefined && depsList[j].has(uNodeId);
-        const sequentialByTime =
-          u.durationMs > 0 &&
-          v.durationMs > 0 &&
-          uEnd <= v.startTimeMs + 0.001;
-
-        if (!explicitDep && !sequentialByTime) {
-          continue;
-        }
-
-        const candDur = weights[i] + bestDur[j];
-        const candCount = 1 + bestCount[j];
+      for (const v of adj[u]) {
+        if (topoPos[v] <= topoPos[u]) continue;
+        const candDur = weights[u] + bestDur[v];
+        const candCount = 1 + bestCount[v];
 
         if (
-          candDur > bestDur[i] + 1e-9 ||
-          (Math.abs(candDur - bestDur[i]) <= 1e-9 &&
-            candCount < bestCount[i])
+          candDur > bestDur[u] + 1e-9 ||
+          (Math.abs(candDur - bestDur[u]) <= 1e-9 &&
+            candCount < bestCount[u])
         ) {
-          bestDur[i] = candDur;
-          bestCount[i] = candCount;
-          bestNext[i] = j;
+          bestDur[u] = candDur;
+          bestCount[u] = candCount;
+          bestNext[u] = v;
         }
       }
     }
@@ -791,7 +912,10 @@ export function buildTraceWaterfall(
       computeSubtreeWeight(child.spanId);
     }
 
-    const childChain = computeChainOnSiblings(children);
+    const childChain = solveSiblingChain(
+      children,
+      (s) => dpMemo.get(s.spanId) ?? Math.max(0, s.durationMs)
+    );
     const effective = Math.max(Math.max(0, span.durationMs), childChain.totalDurationMs);
     dpMemo.set(spanId, effective);
     return effective;
@@ -808,78 +932,20 @@ export function buildTraceWaterfall(
   const collectCriticalBranch = (siblings: OtelSpan[]): void => {
     if (siblings.length === 0) return;
 
-    // Score siblings using subtree effective weight so deep bottlenecks rank accurately
-    const sorted = [...siblings].sort(compareSpans);
-    const n = sorted.length;
-    const nodeIds = sorted.map((s) =>
-      getStringAttr(s.attributes, ['dag.node_id', 'nodeId'])
+    const chain = solveSiblingChain(
+      siblings,
+      (s) => dpMemo.get(s.spanId) ?? Math.max(0, s.durationMs)
     );
-    const depsList = sorted.map((s) => parseDependsOn(s));
-    const weights = sorted.map((s) => dpMemo.get(s.spanId) ?? Math.max(0, s.durationMs));
 
-    const bestDur = new Array<number>(n).fill(0);
-    const bestCount = new Array<number>(n).fill(1);
-    const bestNext = new Array<number>(n).fill(-1);
-
-    for (let i = n - 1; i >= 0; i--) {
-      bestDur[i] = weights[i];
-      bestCount[i] = 1;
-      bestNext[i] = -1;
-
-      const u = sorted[i];
-      const uEnd = Math.max(u.endTimeMs, u.startTimeMs + Math.max(0, u.durationMs));
-      const uNodeId = nodeIds[i];
-
-      for (let j = i + 1; j < n; j++) {
-        const v = sorted[j];
-        const explicitDep = uNodeId !== undefined && depsList[j].has(uNodeId);
-        const sequentialByTime =
-          u.durationMs > 0 &&
-          v.durationMs > 0 &&
-          uEnd <= v.startTimeMs + 0.001;
-
-        if (!explicitDep && !sequentialByTime) {
-          continue;
-        }
-
-        const candDur = weights[i] + bestDur[j];
-        const candCount = 1 + bestCount[j];
-
-        if (
-          candDur > bestDur[i] + 1e-9 ||
-          (Math.abs(candDur - bestDur[i]) <= 1e-9 &&
-            candCount < bestCount[i])
-        ) {
-          bestDur[i] = candDur;
-          bestCount[i] = candCount;
-          bestNext[i] = j;
-        }
-      }
-    }
-
-    let bestStart = 0;
-    for (let i = 1; i < n; i++) {
-      if (
-        bestDur[i] > bestDur[bestStart] + 1e-9 ||
-        (Math.abs(bestDur[i] - bestDur[bestStart]) <= 1e-9 &&
-          bestCount[i] < bestCount[bestStart])
-      ) {
-        bestStart = i;
-      }
-    }
-
-    let curr = bestStart;
-    while (curr !== -1) {
-      const span = sorted[curr];
-      if (!criticalVisited.has(span.spanId)) {
-        criticalVisited.add(span.spanId);
-        criticalPathSpanIds.push(span.spanId);
-        const children = childrenByParent.get(span.spanId);
+    for (const spanId of chain.chainSpanIds) {
+      if (!criticalVisited.has(spanId)) {
+        criticalVisited.add(spanId);
+        criticalPathSpanIds.push(spanId);
+        const children = childrenByParent.get(spanId);
         if (children && children.length > 0) {
           collectCriticalBranch(children);
         }
       }
-      curr = bestNext[curr];
     }
   };
 
@@ -940,6 +1006,7 @@ export interface RecordSpanInput {
 
 export interface OtelTraceAggregatorOptions {
   maxTraces?: number;
+  maxSpansPerTrace?: number;
   nowFn?: () => number;
 }
 
@@ -950,6 +1017,7 @@ interface ActivePerfAnchor {
 
 export class OtelTraceAggregator {
   private readonly maxTraces: number;
+  private readonly maxSpansPerTrace: number;
   private readonly nowFn: () => number;
   private idSeq = 0;
 
@@ -963,6 +1031,10 @@ export class OtelTraceAggregator {
       options?.maxTraces !== undefined && options.maxTraces > 0
         ? Math.floor(options.maxTraces)
         : DEFAULT_MAX_TRACES;
+    this.maxSpansPerTrace =
+      options?.maxSpansPerTrace !== undefined && options.maxSpansPerTrace > 0
+        ? Math.floor(options.maxSpansPerTrace)
+        : DEFAULT_MAX_SPANS_PER_TRACE;
     this.nowFn = options?.nowFn ?? (() => Date.now());
   }
 
@@ -990,6 +1062,13 @@ export class OtelTraceAggregator {
     const existing = this.traces.get(traceId);
     if (existing) {
       existing.push(span);
+      if (existing.length > this.maxSpansPerTrace) {
+        const evicted = existing.shift();
+        if (evicted) {
+          this.spansById.delete(evicted.spanId);
+          this.activePerfAnchors.delete(evicted.spanId);
+        }
+      }
     } else {
       this.traces.set(traceId, [span]);
       this.traceOrder.push(traceId);

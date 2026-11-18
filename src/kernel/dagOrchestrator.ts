@@ -507,8 +507,10 @@ export class DagOrchestrator {
       options.onWaveStart?.(wave.waveIndex, [...wave.nodeIds]);
 
       const waveConcurrency =
-        pipeline.maxConcurrency !== undefined && pipeline.maxConcurrency > 0
-          ? Math.min(pipeline.maxConcurrency, wave.nodeIds.length)
+        pipeline.maxConcurrency !== undefined &&
+        Number.isFinite(pipeline.maxConcurrency) &&
+        pipeline.maxConcurrency > 0
+          ? Math.min(Math.floor(pipeline.maxConcurrency), wave.nodeIds.length)
           : wave.nodeIds.length;
 
       const waveNodeOutputs = await this.runWithConcurrency(
@@ -775,33 +777,37 @@ export class DagOrchestrator {
     parentIds: string[],
     upstreamOutputs: Record<string, string>
   ): { prompt: string; systemPrompt?: string } {
-    const templateVars: Record<string, string> = {};
+    const templateVars = new Map<string, string>();
     const parentSnippets: string[] = [];
 
     for (const parentId of parentIds) {
-      const val = upstreamOutputs[parentId];
+      const val = Object.hasOwn(upstreamOutputs, parentId)
+        ? upstreamOutputs[parentId]
+        : undefined;
       if (val !== undefined) {
-        templateVars[parentId] = val;
+        templateVars.set(parentId, val);
         parentSnippets.push(`${parentId}: ${val.slice(0, 180)}`);
       }
     }
 
     for (const edge of incomingEdges) {
-      const parentVal = upstreamOutputs[edge.from];
+      const parentVal = Object.hasOwn(upstreamOutputs, edge.from)
+        ? upstreamOutputs[edge.from]
+        : undefined;
       if (parentVal !== undefined && edge.dataMapping) {
         for (const targetVar of Object.keys(edge.dataMapping)) {
-          templateVars[targetVar] = parentVal;
+          templateVars.set(targetVar, parentVal);
         }
       }
     }
 
     if (parentSnippets.length > 0) {
-      templateVars.upstream = parentSnippets.join(' | ');
+      templateVars.set('upstream', parentSnippets.join(' | '));
     }
 
     // Interpolate explicit {{var}} placeholders only so unparameterized prompts keep exact semantic cache affinity.
     const prompt = node.promptTemplate.replace(/\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g, (match, key) => {
-      const val = templateVars[key];
+      const val = templateVars.get(key);
       return val !== undefined ? val : match;
     });
 
@@ -955,67 +961,85 @@ export class DagOrchestrator {
       attempts = attempt;
 
       try {
-        if (!fastMode && node.simulatedLatencyMs && node.simulatedLatencyMs > 0) {
-          await this.sleepFn(node.simulatedLatencyMs);
-        }
-
-        const shouldInjectNodeFailure =
-          typeof node.failTimes === 'number'
-            ? attempt <= node.failTimes || (node.failTimes <= 0 && node.simulateFailure === true)
-            : node.simulateFailure === true;
-
-        if (shouldInjectNodeFailure) {
-          throw new Error(
-            `Simulated node failure on "${node.id}" (attempt ${attempt}/${retryPolicy.maxAttempts})`
-          );
-        }
-
-        // Complete synthetic HALF_OPEN -> CLOSED transition at monotonic probe timestamp before routing
-        if (isRecoveryProbe && targetBreakerProvider && scheduledProbeAt !== null) {
-          const breaker = this.gateway.getBreaker(targetBreakerProvider);
-          let probeTick = scheduledProbeAt + 1;
-          while (breaker.getState(probeTick) !== 'CLOSED') {
-            breaker.recordSuccess(probeTick);
-            probeTick += 1;
-          }
-          scheduledProbeAt = null;
-        }
-
         let attemptOutput = '';
-        const routeRequest: GatewayRequest = {
-          traceId,
-          prompt,
-          systemPrompt,
-          policy: node.policy ?? pipeline.defaultPolicy,
-          taskType: inferTaskType(node.role),
-          preferredProvider: node.provider,
-          preferredModelId: node.modelId,
-          bypassCache,
-          simulateProviderFailures,
-          metadata: {
-            pipelineId: pipeline.id,
-            nodeId: node.id,
-            role: node.role,
-            ...(node.moduleId ? { moduleId: node.moduleId } : {}),
-            ...(node.metadata ?? {}),
-          },
+        const runAttempt = async (): Promise<GatewayDecision> => {
+          if (!fastMode && node.simulatedLatencyMs && node.simulatedLatencyMs > 0) {
+            await this.sleepWithAbort(node.simulatedLatencyMs, params.signal);
+          }
+
+          if (params.signal?.aborted) {
+            throw createAbortError();
+          }
+
+          const shouldInjectNodeFailure =
+            typeof node.failTimes === 'number'
+              ? attempt <= node.failTimes || (node.failTimes <= 0 && node.simulateFailure === true)
+              : node.simulateFailure === true;
+
+          if (shouldInjectNodeFailure) {
+            throw new Error(
+              `Simulated node failure on "${node.id}" (attempt ${attempt}/${retryPolicy.maxAttempts})`
+            );
+          }
+
+          // Complete synthetic HALF_OPEN -> CLOSED transition at monotonic probe timestamp before routing
+          if (isRecoveryProbe && targetBreakerProvider && scheduledProbeAt !== null) {
+            const breaker = this.gateway.getBreaker(targetBreakerProvider);
+            let probeTick = scheduledProbeAt + 1;
+            const maxSteps = breaker.getSnapshot(probeTick).config.successThreshold + 5;
+            for (let step = 0; step < maxSteps && breaker.getState(probeTick) !== 'CLOSED'; step += 1) {
+              breaker.recordSuccess(probeTick);
+              probeTick += 1;
+            }
+            scheduledProbeAt = null;
+          }
+
+          const routeRequest: GatewayRequest = {
+            traceId,
+            prompt,
+            systemPrompt,
+            policy: node.policy ?? pipeline.defaultPolicy,
+            taskType: inferTaskType(node.role),
+            preferredProvider: node.provider,
+            preferredModelId: node.modelId,
+            bypassCache,
+            simulateProviderFailures,
+            metadata: {
+              pipelineId: pipeline.id,
+              nodeId: node.id,
+              role: node.role,
+              ...(node.moduleId ? { moduleId: node.moduleId } : {}),
+              ...(node.metadata ?? {}),
+            },
+          };
+
+          return await this.gateway.route(routeRequest, (model: ModelProfile) => {
+            const moduleTag = node.moduleId ? ` via ${node.moduleId}` : '';
+            attemptOutput = `[${model.provider}/${model.id}${moduleTag}] ${node.label} completed (wave=${waveIndex}, attempt=${attempt})`;
+            return attemptOutput;
+          });
         };
 
-        const routePromise = this.gateway.route(routeRequest, (model: ModelProfile) => {
-          const moduleTag = node.moduleId ? ` via ${node.moduleId}` : '';
-          attemptOutput = `[${model.provider}/${model.id}${moduleTag}] ${node.label} completed (wave=${waveIndex}, attempt=${attempt})`;
-          return attemptOutput;
-        });
-
+        const attemptPromise = runAttempt();
         const decision =
           node.timeoutMs && node.timeoutMs > 0
-            ? await this.withTimeout(routePromise, node.timeoutMs, node.id)
-            : await routePromise;
+            ? await this.withTimeout(attemptPromise, node.timeoutMs, node.id)
+            : await attemptPromise;
+
+        if (decision.outcome === 'BUDGET_EXCEEDED') {
+          lastError = decision.reason;
+          finalDecision = decision;
+          break;
+        }
 
         if (decision.outcome === 'RATE_LIMITED') {
           lastError = decision.reason;
           finalDecision = decision;
-          if (attempt < retryPolicy.maxAttempts && this.isRetryableError(lastError, retryPolicy)) {
+          if (
+            attempt < retryPolicy.maxAttempts &&
+            this.isRetryableError(lastError, retryPolicy) &&
+            !params.signal?.aborted
+          ) {
             const delayMs = computeRetryDelayMs(retryPolicy, attempt);
             this.tracer.addEvent(nodeSpan.spanId, 'retry.rate_limited', {
               attempt,
@@ -1023,7 +1047,7 @@ export class DagOrchestrator {
               backoffDelayMs: delayMs,
               reason: decision.reason,
             });
-            await this.sleepFn(fastMode ? Math.min(2, delayMs) : delayMs);
+            await this.sleepWithAbort(fastMode ? Math.min(2, delayMs) : delayMs, params.signal);
             continue;
           }
           break;
@@ -1075,7 +1099,12 @@ export class DagOrchestrator {
             backoffDelayMs: delayMs,
             error: message,
           });
-          await this.sleepFn(fastMode ? Math.min(2, delayMs) : delayMs);
+          try {
+            await this.sleepWithAbort(fastMode ? Math.min(2, delayMs) : delayMs, params.signal);
+          } catch (abortErr) {
+            lastError = abortErr instanceof Error ? abortErr.message : String(abortErr);
+            break;
+          }
           continue;
         }
         break;
@@ -1086,7 +1115,11 @@ export class DagOrchestrator {
     const wallElapsedMs = Math.max(0, this.nowFn() - nodeStartMs);
     const measuredMs = Math.max(perfElapsedMs, wallElapsedMs);
 
-    const succeeded = finalDecision !== null && finalDecision.outcome !== 'RATE_LIMITED' && lastError === '';
+    const succeeded =
+      finalDecision !== null &&
+      finalDecision.outcome !== 'RATE_LIMITED' &&
+      finalDecision.outcome !== 'BUDGET_EXCEEDED' &&
+      lastError === '';
     const isCached = Boolean(finalDecision?.cacheHit && succeeded);
 
     let spanDurationMs: number;
@@ -1095,6 +1128,8 @@ export class DagOrchestrator {
     } else if (fastMode) {
       const simHint = node.simulatedLatencyMs ? Math.min(node.simulatedLatencyMs, 8) : 1.5;
       spanDurationMs = roundMs(Math.max(0.25, measuredMs > 0.25 ? measuredMs : simHint));
+    } else if (!succeeded) {
+      spanDurationMs = roundMs(Math.max(0.5, measuredMs));
     } else {
       spanDurationMs = roundMs(Math.max(0.5, measuredMs, node.simulatedLatencyMs ?? 0));
     }
@@ -1176,6 +1211,46 @@ export class DagOrchestrator {
     return policy.retryableErrors.some((pattern) => lower.includes(pattern.toLowerCase()));
   }
 
+  private async sleepWithAbort(ms: number, signal?: AbortSignal): Promise<void> {
+    if (signal?.aborted) {
+      throw createAbortError();
+    }
+    if (ms <= 0) {
+      return;
+    }
+    if (!signal) {
+      await this.sleepFn(ms);
+      return;
+    }
+    await new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const onAbort = () => {
+        if (!settled) {
+          settled = true;
+          signal.removeEventListener('abort', onAbort);
+          reject(createAbortError());
+        }
+      };
+      signal.addEventListener('abort', onAbort, { once: true });
+      void this.sleepFn(ms).then(
+        () => {
+          if (!settled) {
+            settled = true;
+            signal.removeEventListener('abort', onAbort);
+            resolve();
+          }
+        },
+        (err) => {
+          if (!settled) {
+            settled = true;
+            signal.removeEventListener('abort', onAbort);
+            reject(err);
+          }
+        }
+      );
+    });
+  }
+
   private async withTimeout<T>(promise: Promise<T>, timeoutMs: number, nodeId: string): Promise<T> {
     let timerId: ReturnType<typeof setTimeout> | undefined;
     try {
@@ -1207,12 +1282,58 @@ export class DagOrchestrator {
       return anySuccess ? 'PARTIAL_SUCCESS' : 'FAILED';
     }
 
+    const incomingByTarget = new Map<string, DagEdge[]>();
+    for (const edge of edges) {
+      const list = incomingByTarget.get(edge.to);
+      if (list) {
+        list.push(edge);
+      } else {
+        incomingByTarget.set(edge.to, [edge]);
+      }
+    }
+
+    const expectedSkipMemo = new Map<string, boolean>();
+    const isExpectedCompensationSkip = (nodeId: string, visiting = new Set<string>()): boolean => {
+      const cached = expectedSkipMemo.get(nodeId);
+      if (cached !== undefined) return cached;
+      if (visiting.has(nodeId)) return false;
+      visiting.add(nodeId);
+
+      const res = Object.hasOwn(nodeResults, nodeId) ? nodeResults[nodeId] : undefined;
+      if (!res || res.status !== 'SKIPPED') {
+        expectedSkipMemo.set(nodeId, false);
+        return false;
+      }
+
+      const incoming = incomingByTarget.get(nodeId) ?? [];
+      if (incoming.length === 0) {
+        expectedSkipMemo.set(nodeId, false);
+        return false;
+      }
+
+      const allGatedByOnFailure = incoming.every((e) => {
+        const cond = e.condition ?? 'on_success';
+        const parentRes = Object.hasOwn(nodeResults, e.from) ? nodeResults[e.from] : undefined;
+        if (!parentRes) return false;
+        if (cond === 'on_failure' && parentRes.status !== 'FAILED') {
+          return true;
+        }
+        if (cond !== 'always' && parentRes.status === 'SKIPPED') {
+          return isExpectedCompensationSkip(e.from, visiting);
+        }
+        return false;
+      });
+
+      expectedSkipMemo.set(nodeId, allGatedByOnFailure);
+      return allGatedByOnFailure;
+    };
+
     let completedCount = 0;
     let failedCount = 0;
     let unexpectedSkipCount = 0;
 
     for (const node of nodes) {
-      const res = nodeResults[node.id];
+      const res = Object.hasOwn(nodeResults, node.id) ? nodeResults[node.id] : undefined;
       if (!res) {
         unexpectedSkipCount += 1;
         continue;
@@ -1222,10 +1343,7 @@ export class DagOrchestrator {
       } else if (res.status === 'FAILED') {
         failedCount += 1;
       } else if (res.status === 'SKIPPED') {
-        const incoming = edges.filter((e) => e.to === node.id);
-        const onlyOnFailureBranches =
-          incoming.length > 0 && incoming.every((e) => e.condition === 'on_failure');
-        if (!onlyOnFailureBranches) {
+        if (!isExpectedCompensationSkip(node.id)) {
           unexpectedSkipCount += 1;
         }
       }

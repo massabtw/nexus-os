@@ -124,7 +124,8 @@ export type RoutingOutcome =
   | 'SEMANTIC_CACHE_HIT'
   | 'PRIMARY_ROUTED'
   | 'FAILOVER_ROUTED'
-  | 'RATE_LIMITED';
+  | 'RATE_LIMITED'
+  | 'BUDGET_EXCEEDED';
 
 export type GatewayTaskType =
   | 'coding'

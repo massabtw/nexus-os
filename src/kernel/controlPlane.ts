@@ -91,13 +91,16 @@ export class NexusControlPlane {
     this.maxRecentTraces = Math.max(1, options.maxRecentTraces ?? 15);
 
     this.registry = new EcosystemRegistry(undefined, undefined, this.nowFn);
-    this.gateway = new ResilienceGateway({
-      ...(options.gatewayOptions ?? {}),
-      nowFn: this.nowFn,
-    });
     this.ledger = new FinOpsLedger({
       dailyBudgetUsd: options.dailyBudgetUsd ?? 250,
       nowFn: this.nowFn,
+    });
+    this.gateway = new ResilienceGateway({
+      ...(options.gatewayOptions ?? {}),
+      nowFn: this.nowFn,
+      budgetRemainingFn:
+        options.gatewayOptions?.budgetRemainingFn ??
+        (() => this.ledger.getRemainingBudget()),
     });
     this.tracer = new OtelTraceAggregator({
       nowFn: this.nowFn,
@@ -244,15 +247,18 @@ export class NexusControlPlane {
 
     this.ledger.recordDecision(decision);
 
+    const isRejected =
+      decision.outcome === 'RATE_LIMITED' ||
+      decision.outcome === 'BUDGET_EXCEEDED';
     const spanStatus: OtelSpanStatus = decision.cacheHit
       ? 'CACHED'
-      : decision.outcome === 'RATE_LIMITED'
+      : isRejected
       ? 'ERROR'
       : 'OK';
 
     this.tracer.finishSpan(span.spanId, {
       status: spanStatus,
-      ...(decision.outcome === 'RATE_LIMITED' ? { statusMessage: decision.reason } : {}),
+      ...(isRejected ? { statusMessage: decision.reason } : {}),
       durationMs: Math.max(0.05, decision.latencyMs),
       attributes: {
         'llm.provider': decision.selectedProvider,

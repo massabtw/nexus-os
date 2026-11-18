@@ -402,20 +402,37 @@ export function computeSemanticEmbedding(text: string): number[] {
   return vec;
 }
 
+function isZeroVector(vec: number[]): boolean {
+  for (let i = 0; i < vec.length; i += 1) {
+    if (vec[i] !== 0) {
+      return false;
+    }
+  }
+  return true;
+}
+
 /**
  * Computes cosine similarity in [-1, 1] between two numeric embedding vectors.
+ * Rejects vector dimension mismatches and non-finite components.
  */
 export function cosineSimilarity(a: number[], b: number[]): number {
-  const len = Math.min(a.length, b.length);
-  if (len === 0) {
+  if (a.length !== b.length) {
+    throw new RangeError(
+      `Vector dimension mismatch: cannot compute cosine similarity for lengths ${a.length} and ${b.length}`
+    );
+  }
+  if (a.length === 0) {
     return 0;
   }
   let dot = 0;
   let normA = 0;
   let normB = 0;
-  for (let i = 0; i < len; i += 1) {
+  for (let i = 0; i < a.length; i += 1) {
     const va = a[i];
     const vb = b[i];
+    if (!Number.isFinite(va) || !Number.isFinite(vb)) {
+      throw new RangeError(`Non-finite embedding value at index ${i}`);
+    }
     dot += va * vb;
     normA += va * va;
     normB += vb * vb;
@@ -523,6 +540,10 @@ export class CircuitBreaker {
   private pruneFailures(now: number): void {
     const windowMs = this.config.rollingWindowMs ?? 0;
     if (windowMs <= 0) {
+      const cap = Math.max(this.config.failureThreshold, 256);
+      if (this.failureTimestamps.length > cap) {
+        this.failureTimestamps = this.failureTimestamps.slice(-cap);
+      }
       return;
     }
     const cutoff = now - windowMs;
@@ -550,6 +571,9 @@ export class CircuitBreaker {
       failureCount,
       timestamp,
     });
+    if (this.transitions.length > 500) {
+      this.transitions = this.transitions.slice(-500);
+    }
   }
 
   private advanceState(now: number): void {
@@ -815,13 +839,13 @@ export class TokenBucketRateLimiter {
   ) {
     this.key = key;
     this.nowFn = nowFn ?? (() => Date.now());
-    this.capacity = Math.max(0, config.capacity);
-    this.effectiveRate = Math.max(
-      0,
-      config.refillTokensPerSec ?? config.refillRatePerSec
-    );
+    const capRaw = Number.isFinite(config.capacity) ? config.capacity : 0;
+    const rateRaw = config.refillTokensPerSec ?? config.refillRatePerSec;
+    const rateFinite = Number.isFinite(rateRaw) ? rateRaw : 0;
+    this.capacity = Math.max(0, capRaw);
+    this.effectiveRate = Math.max(0, rateFinite);
     this.initialTokens =
-      config.initialTokens !== undefined
+      config.initialTokens !== undefined && Number.isFinite(config.initialTokens)
         ? Math.min(this.capacity, Math.max(0, config.initialTokens))
         : this.capacity;
     this.tokens = this.initialTokens;
@@ -844,10 +868,26 @@ export class TokenBucketRateLimiter {
   }
 
   public consume(tokens = 1, nowMs?: number): TokenConsumeResult {
+    if (Number.isNaN(tokens) || tokens < 0) {
+      throw new RangeError(
+        `TokenBucketRateLimiter "${this.key}" requires a non-negative finite token count, got ${tokens}`
+      );
+    }
     const now = nowMs ?? this.nowFn();
     this.refill(now);
 
-    const requested = Math.max(0, tokens);
+    if (!Number.isFinite(tokens)) {
+      this.totalRejected += 1;
+      return {
+        allowed: false,
+        requested: tokens,
+        remainingTokens: this.tokens,
+        retryAfterMs: 60_000,
+        snapshot: this.buildSnapshot(),
+      };
+    }
+
+    const requested = tokens;
     if (requested > this.capacity || this.tokens + 1e-9 < requested) {
       this.totalRejected += 1;
       const deficit = Math.max(0, requested - this.tokens);
@@ -1201,6 +1241,7 @@ export interface ResilienceGatewayOptions {
   cacheSimilarityThreshold?: number;
   cacheTtlMs?: number;
   maxCacheEntries?: number;
+  budgetRemainingFn?: () => number;
   onDecision?: (decision: GatewayDecision) => void;
 }
 
@@ -1212,6 +1253,7 @@ export class ResilienceGateway {
   private readonly cacheSimilarityThreshold: number;
   private readonly cacheTtlMs: number;
   private readonly maxCacheEntries: number;
+  private budgetRemainingFn?: () => number;
   private readonly onDecision?: (decision: GatewayDecision) => void;
 
   private readonly breakers = new Map<string, CircuitBreaker>();
@@ -1242,6 +1284,7 @@ export class ResilienceGateway {
     this.cacheSimilarityThreshold = options.cacheSimilarityThreshold ?? 0.92;
     this.cacheTtlMs = options.cacheTtlMs ?? 3_600_000;
     this.maxCacheEntries = Math.max(16, options.maxCacheEntries ?? 512);
+    this.budgetRemainingFn = options.budgetRemainingFn;
     this.onDecision = options.onDecision;
 
     const providers = new Set<ProviderId>(ALL_PROVIDERS);
@@ -1262,6 +1305,10 @@ export class ResilienceGateway {
     for (const bucket of this.buckets.values()) {
       bucket.setNowFn(nowFn);
     }
+  }
+
+  public setBudgetRemainingFn(fn?: () => number): void {
+    this.budgetRemainingFn = fn;
   }
 
   public getBreaker(provider: ProviderId | string): CircuitBreaker {
@@ -1427,12 +1474,17 @@ export class ResilienceGateway {
     const requestId = request.requestId ?? generateId('req', now);
     const traceId = request.traceId ?? generateId('tr', now);
     const { inputTokens, outputTokens } = this.estimateTokens(request);
-    const threshold = request.cacheSimilarityThreshold ?? this.cacheSimilarityThreshold;
+    const rawThreshold =
+      request.cacheSimilarityThreshold ?? this.cacheSimilarityThreshold;
+    const threshold = Number.isFinite(rawThreshold)
+      ? Math.max(0, Math.min(1, rawThreshold))
+      : this.cacheSimilarityThreshold;
 
     const queryEmbedding = computeSemanticEmbedding(request.prompt);
+    const hasSignalEmbedding = !isZeroVector(queryEmbedding);
 
-    // Step A: Semantic Cache Check
-    if (!request.bypassCache) {
+    // Step A: Semantic Cache Check (never match zero-norm embeddings)
+    if (!request.bypassCache && hasSignalEmbedding) {
       this.pruneExpiredCache(now);
       const hit = this.findBestCacheMatch(queryEmbedding, threshold);
       if (hit) {
@@ -1471,16 +1523,95 @@ export class ResilienceGateway {
       }
     }
 
-    // Step B: Task Complexity Scoring
-    const complexity = this.scoreComplexity(request);
+    // Step B: Hard Budget Cap Check BEFORE Candidate Selection / Execution
+    const remainingBudget = this.budgetRemainingFn
+      ? this.budgetRemainingFn()
+      : undefined;
+    const hasBudgetCap =
+      remainingBudget !== undefined && Number.isFinite(remainingBudget);
 
-    // Step C: Rank Healthy Candidate Models
-    const candidates = this.selectModels(request, complexity);
+    if (hasBudgetCap && remainingBudget <= 0) {
+      const finishedNow = this.nowFn();
+      const budgetDecision: GatewayDecision = {
+        requestId,
+        traceId,
+        outcome: 'BUDGET_EXCEEDED',
+        policy: request.policy,
+        selectedProvider:
+          request.preferredProvider ?? this.models[0]?.provider ?? 'anthropic',
+        selectedModelId:
+          request.preferredModelId ?? this.models[0]?.id ?? 'unavailable',
+        fallbackChain: [],
+        attemptedModels: [],
+        cacheHit: false,
+        estimatedCostUsd: 0,
+        actualCostUsd: 0,
+        baselineCostUsd: 0,
+        savedCostUsd: 0,
+        latencyMs: Math.max(0.05, Date.now() - wallStart),
+        inputTokens: 0,
+        outputTokens: 0,
+        reason: `Daily budget cap exhausted (remaining=$${Math.max(
+          0,
+          remainingBudget
+        ).toFixed(6)})`,
+        timestamp: finishedNow,
+      };
+      this.onDecision?.(budgetDecision);
+      return budgetDecision;
+    }
+
+    // Step C: Task Complexity Scoring & Healthy Budget-Compliant Candidate Ranking
+    const complexity = this.scoreComplexity(request);
+    const effectiveRequest: GatewayRequest = hasBudgetCap
+      ? {
+          ...request,
+          maxCostUsd:
+            request.maxCostUsd !== undefined
+              ? Math.min(request.maxCostUsd, remainingBudget)
+              : remainingBudget,
+        }
+      : request;
+
+    const candidates = this.selectModels(effectiveRequest, complexity);
     const fallbackChain = candidates.map((m) => m.id);
     const frontierBaselineCostUsd = this.computeFrontierBaselineCost(
       inputTokens,
       outputTokens
     );
+
+    if (candidates.length === 0 && hasBudgetCap) {
+      const unconstrained = this.selectModels(request, complexity);
+      if (unconstrained.length > 0) {
+        const finishedNow = this.nowFn();
+        const budgetDecision: GatewayDecision = {
+          requestId,
+          traceId,
+          outcome: 'BUDGET_EXCEEDED',
+          policy: request.policy,
+          selectedProvider:
+            request.preferredProvider ?? unconstrained[0].provider,
+          selectedModelId:
+            request.preferredModelId ?? unconstrained[0].id,
+          fallbackChain: [],
+          attemptedModels: [],
+          cacheHit: false,
+          estimatedCostUsd: 0,
+          actualCostUsd: 0,
+          baselineCostUsd: 0,
+          savedCostUsd: 0,
+          latencyMs: Math.max(0.05, Date.now() - wallStart),
+          inputTokens: 0,
+          outputTokens: 0,
+          reason: `Estimated model cost exceeds remaining daily budget ($${remainingBudget.toFixed(
+            6
+          )})`,
+          timestamp: finishedNow,
+        };
+        this.onDecision?.(budgetDecision);
+        return budgetDecision;
+      }
+    }
 
     // Step D: Zero-Downtime Automatic Failover Execution
     const attemptedModels: string[] = [];
@@ -1774,10 +1905,16 @@ export class ResilienceGateway {
     queryEmbedding: number[],
     threshold: number
   ): { entry: SemanticCacheEntry; similarity: number } | null {
+    if (queryEmbedding.length !== EMBEDDING_DIMS || isZeroVector(queryEmbedding)) {
+      return null;
+    }
     let bestEntry: SemanticCacheEntry | null = null;
     let bestSim = -1;
 
     for (const entry of this.cache) {
+      if (entry.embedding.length !== queryEmbedding.length || isZeroVector(entry.embedding)) {
+        continue;
+      }
       const sim = cosineSimilarity(queryEmbedding, entry.embedding);
       if (sim > bestSim) {
         bestSim = sim;
@@ -1802,6 +1939,9 @@ export class ResilienceGateway {
     originalCostUsd: number;
     now: number;
   }): void {
+    if (params.embedding.length !== EMBEDDING_DIMS || isZeroVector(params.embedding)) {
+      return;
+    }
     const promptHash = canonicalPromptHash(params.prompt);
     const normalizedPrompt = normalizePromptText(params.prompt);
     const existing = this.cache.find((e) => e.promptHash === promptHash);
